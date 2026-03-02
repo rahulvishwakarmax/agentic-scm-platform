@@ -1,0 +1,7 @@
+[project]
+name = "scm-agentic-ai"
+version = "0.0.0"
+description = "Agentic AI for supply-chain management (SCM)."
+readme = "README.md"
+requires-python = ">=3.11"
+
