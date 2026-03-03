@@ -1,6 +1,5 @@
 import uuid
-from datetime import date
-from typing import Dict, List
+from typing import Dict
 
 import numpy as np
 
@@ -16,21 +15,22 @@ from src.simulator.event_engine import EventEngine
 
 class SupplySim:
     """
-    Core simulation runner.
+    Core stochastic supply chain simulation engine.
     """
 
-    def __init__(self, config: SimulationConfig):
+    def __init__(self, config: SimulationConfig, policy):
         self.config = config
         self.rng = np.random.default_rng(config.seed)
-
+        self.policy = policy
+        
         self.demand_engine = DemandEngine(config)
         self.event_engine = EventEngine(config)
 
         self.state = self._initialize_state()
 
-    # --------------------------------------------------
+    # ==================================================
     # INITIALIZATION
-    # --------------------------------------------------
+    # ==================================================
 
     def _initialize_state(self) -> SupplyChainState:
         products = self._generate_products()
@@ -54,14 +54,20 @@ class SupplySim:
             demand_history=demand_history,
             metrics={
                 "total_cost": 0.0,
-                "stockouts": 0,
+                "holding_cost": 0.0,
+                "procurement_cost": 0.0,
+                "total_demand": 0,
+                "fulfilled_units": 0,
+                "stockout_units": 0,
                 "service_level": 1.0,
             },
         )
 
     def _generate_products(self) -> Dict[str, Product]:
         products = {}
-        for i in range(50 if self.config.scale == "dev" else 300):
+        count = 50 if self.config.scale == "dev" else 300
+
+        for i in range(count):
             sku = f"SKU-{i}"
             products[sku] = Product(
                 sku=sku,
@@ -120,54 +126,96 @@ class SupplySim:
                 )
         return inventory
 
-    # --------------------------------------------------
-    # DAILY SIMULATION STEP
-    # --------------------------------------------------
+    # ==================================================
+    # SIMULATION OPERATIONS
+    # ==================================================
 
-    def step(self):
+    def _process_order_arrivals(self):
+        state = self.state
+        remaining_orders = []
+
+        for order in state.open_orders:
+            if state.current_day >= order.expected_arrival_day:
+                key = f"{order.sku}_{order.warehouse_id}"
+                state.inventory[key].on_hand += order.quantity
+            else:
+                remaining_orders.append(order)
+
+        state.open_orders = remaining_orders
+
+    def _fulfill_demand(self, realized_demand: Dict[str, int]):
         state = self.state
 
-        # 1. Generate new events
-        new_events = self.event_engine.generate_events(state)
-        state.active_events.extend(new_events)
-
-        # 2. Apply events
-        self.event_engine.apply_events(state)
-
-        # 3. Realize daily demand
-        realized_demand = self.demand_engine.realize_daily_demand(state)
-
-        # 4. Apply demand to inventory
         for sku, demand in realized_demand.items():
+            state.metrics["total_demand"] += demand
+            remaining = demand
+
             for wid in state.warehouses:
                 key = f"{sku}_{wid}"
                 inv = state.inventory[key]
 
-                if inv.on_hand >= demand:
-                    inv.on_hand -= demand
-                else:
-                    state.metrics["stockouts"] += 1
-                    inv.on_hand = 0
+                if remaining <= 0:
+                    break
 
-                # holding cost accumulation
-                state.metrics["total_cost"] += (
-                    inv.on_hand
-                    * state.products[sku].holding_cost
-                )
+                available = inv.on_hand
 
-        # 5. Update demand history
+                if available > 0:
+                    shipped = min(available, remaining)
+                    inv.on_hand -= shipped
+                    remaining -= shipped
+                    state.metrics["fulfilled_units"] += shipped
+
+            if remaining > 0:
+                state.metrics["stockout_units"] += remaining
+
+
+    def _compute_holding_cost(self):
+        state = self.state
+
+        for inv in state.inventory.values():
+            product = state.products[inv.sku]
+            cost = inv.on_hand * product.holding_cost
+            state.metrics["holding_cost"] += cost
+            state.metrics["total_cost"] += cost
+
+    # ==================================================
+    # MAIN LOOP
+    # ==================================================
+
+    def step(self):
+        state = self.state
+
+        # 1. Process arrivals
+        self._process_order_arrivals()
+
+        # 2. Generate new events
+        new_events = self.event_engine.generate_events(state)
+        state.active_events.extend(new_events)
+
+        # 3. Apply active disruptions
+        self.event_engine.apply_events(state)
+
+        # 4. Realize demand
+        realized_demand = self.demand_engine.realize_daily_demand(state)
+
+        # 5. Fulfill demand
+        self._fulfill_demand(realized_demand)
+
+        # 6. Apply policy
+        self.policy.apply(state)
+
+        # 7. Holding cost
+        self._compute_holding_cost()
+
+        # 8. Update demand history
         for sku, value in realized_demand.items():
             state.demand_history[sku].append(value)
 
-        # 6. Recover expired events
+        # 9. Recover expired events
         self.event_engine.recover_expired_events(state)
 
-        # 7. Advance day
+        # 10. Advance day
         StateTransitionService.advance_day(state)
-
-    # --------------------------------------------------
-    # RUN SIMULATION
-    # --------------------------------------------------
 
     def run(self):
         for _ in range(self.config.days):
@@ -175,16 +223,23 @@ class SupplySim:
 
         self._finalize_metrics()
 
+    # ==================================================
+    # METRICS
+    # ==================================================
+
     def _finalize_metrics(self):
-        days = self.config.days
-        total_stockouts = self.state.metrics["stockouts"]
-        total_cost = self.state.metrics["total_cost"]
+        state = self.state
 
-        service_level = 1 - (total_stockouts / (days * len(self.state.products)))
+        if state.metrics["total_demand"] > 0:
+            state.metrics["service_level"] = (
+                state.metrics["fulfilled_units"]
+                / state.metrics["total_demand"]
+            )
+        else:
+            state.metrics["service_level"] = 1.0
 
-        self.state.metrics["service_level"] = service_level
-
-        print("Simulation Complete")
-        print("Total Cost:", round(total_cost, 2))
-        print("Stockouts:", total_stockouts)
-        print("Service Level:", round(service_level, 3))
+        print("\nSimulation Complete")
+        print("Total Cost:", round(state.metrics["total_cost"], 2))
+        print("Holding Cost:", round(state.metrics["holding_cost"], 2))
+        print("Procurement Cost:", round(state.metrics["procurement_cost"], 2))
+        print("Service Level:", round(state.metrics["service_level"], 3))

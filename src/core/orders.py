@@ -1,6 +1,5 @@
 from pydantic import BaseModel
 from enum import Enum
-from datetime import date
 
 
 class OrderStatus(str, Enum):
@@ -18,5 +17,5 @@ class PurchaseOrder(BaseModel):
     quantity: int
     unit_cost: float
     status: OrderStatus
-    created_at: date
-    expected_arrival: date
+    created_at_day: int
+    expected_arrival_day: int
